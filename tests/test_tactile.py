@@ -17,9 +17,10 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from quietframe import tactile
+from quietframe import config, speech, tactile
 from quietframe.config import Settings
 from quietframe.service import create_app
+from quietframe.speech import EDGE_VOICES
 from quietframe.tactile import (
     REPEAT_SECONDS,
     UNKNOWN_SECONDS,
@@ -480,6 +481,75 @@ def test_cli_rejects_invalid_or_misplaced_stop_after(capsys):
         assert "--reader" in capsys.readouterr().err.lower()
 
     assert opened == []
+
+
+def _fake_edge_voices(monkeypatch) -> list[str]:
+    voices: list[str] = []
+    monkeypatch.setattr(speech, "edge_tts_available", lambda: True)
+    monkeypatch.setattr(speech, "_edge_synthesize", lambda text, voice, path: voices.append(voice))
+    monkeypatch.setattr(speech.EdgeSpeech, "_play", lambda self, path: None)
+    return voices
+
+
+def test_cli_uses_english_voice_with_edge_even_when_locale_is_chinese(monkeypatch):
+    voices = _fake_edge_voices(monkeypatch)
+    monkeypatch.setattr(config, "load_dotenv", lambda: False)
+    monkeypatch.setenv("QUIETFRAME_TTS", "edge")
+    monkeypatch.setenv("QUIETFRAME_LOCALE", "zh-CN")
+    assert cli_main(["--plate", "tile_sine"], out=io.StringIO()) == 0
+    assert voices and set(voices) == {EDGE_VOICES["en"]}
+
+
+def test_cli_reads_voice_from_dotenv(monkeypatch, tmp_path):
+    voices = _fake_edge_voices(monkeypatch)
+    env_file = tmp_path / ".env"
+    env_file.write_text("QUIETFRAME_TTS=edge\nQUIETFRAME_LOCALE=zh-CN\n", encoding="utf-8")
+    monkeypatch.setenv("QUIETFRAME_TTS", "")
+    monkeypatch.delenv("QUIETFRAME_TTS")
+    monkeypatch.setenv("QUIETFRAME_LOCALE", "")
+    monkeypatch.delenv("QUIETFRAME_LOCALE")
+    monkeypatch.delenv("AIGLASSES_TTS", raising=False)
+    real_load_dotenv = config.load_dotenv
+    assert real_load_dotenv is not None
+    monkeypatch.setattr(config, "load_dotenv", lambda: real_load_dotenv(str(env_file)))
+    assert cli_main(["--plate", "tile_sine"], out=io.StringIO()) == 0
+    assert voices and set(voices) == {EDGE_VOICES["en"]}
+
+
+def test_cli_reads_legacy_aiglasses_tts(monkeypatch):
+    voices = _fake_edge_voices(monkeypatch)
+    monkeypatch.setattr(config, "load_dotenv", lambda: False)
+    monkeypatch.delenv("QUIETFRAME_TTS", raising=False)
+    monkeypatch.setenv("AIGLASSES_TTS", "edge")
+    with pytest.warns(DeprecationWarning, match="AIGLASSES_TTS"):
+        assert cli_main(["--plate", "tile_sine"], out=io.StringIO()) == 0
+    assert voices and set(voices) == {EDGE_VOICES["en"]}
+
+
+def test_cli_invalid_voice_exits_two_and_list_still_works(monkeypatch):
+    monkeypatch.setattr(config, "load_dotenv", lambda: False)
+    monkeypatch.setenv("QUIETFRAME_TTS", "cloud")
+    err = io.StringIO()
+    assert cli_main(["--plate", "linear"], out=io.StringIO(), err=err) == 2
+    lines = err.getvalue().strip().splitlines()
+    assert len(lines) == 1
+    assert "QUIETFRAME_TTS" in lines[0]
+    assert "Traceback" not in err.getvalue()
+    out = io.StringIO()
+    assert cli_main(["--list"], out=out) == 0
+    assert "polar_cardioid" in out.getvalue()
+
+
+def test_cli_reports_unrelated_bad_settings_on_one_line(monkeypatch):
+    monkeypatch.setattr(config, "load_dotenv", lambda: False)
+    monkeypatch.setenv("QUIETFRAME_MODE", "hardware")
+    monkeypatch.setenv("DEVICE_INGEST_TOKEN", "")
+    err = io.StringIO()
+    assert cli_main(["--plate", "linear"], out=io.StringIO(), err=err) == 2
+    lines = err.getvalue().strip().splitlines()
+    assert len(lines) == 1
+    assert "DEVICE_INGEST_TOKEN" in lines[0]
+    assert "Traceback" not in err.getvalue()
 
 
 # ---------- D9, D11: boundaries and docs ----------
